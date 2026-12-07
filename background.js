@@ -1,66 +1,222 @@
 // background.js
 
-function setBadge(tabId, text, color) {
-  chrome.action.setBadgeText({ text, tabId });
-  if (color) chrome.action.setBadgeBackgroundColor({ color, tabId });
+const API_URL = 'https://api.tinyurl.com/create';
+const DEFAULT_TITLE = "Shorten this page's URL with TinyURL";
+const OFFSCREEN_DOCUMENT_PATH = 'offscreen.html';
+const CONTEXT_MENU_ID = 'shorten-link';
+const REQUEST_TIMEOUT_MS = 10000;
+const BADGE_CLEAR_DELAY_MS = 3500;
+const MAX_HISTORY_ITEMS = 10;
+
+const inFlightTabs = new Set();
+const badgeTimers = new Map();
+let clipboardQueue = Promise.resolve();
+
+function getTabKey(tabId) {
+  return tabId ?? 'global';
 }
 
-// Shorten the tab's URL with the TinyURL API and copy the result to the clipboard.
-// The badge shows "OK" only when the link really was copied.
-async function shortenUrl(tab, apiKey) {
-  setBadge(tab.id, '...', '#FFA500');
+function clearBadgeTimer(tabId) {
+  const key = getTabKey(tabId);
+  const existing = badgeTimers.get(key);
+  if (existing) {
+    clearTimeout(existing);
+    badgeTimers.delete(key);
+  }
+}
+
+async function setBadge(tabId, text, color) {
+  const target = tabId != null ? { tabId } : {};
   try {
-    const response = await fetch('https://api.tinyurl.com/create', {
+    await chrome.action.setBadgeText({ text, ...target });
+    if (color) {
+      await chrome.action.setBadgeBackgroundColor({ color, ...target });
+    }
+  } catch {
+    // Tab may have been closed before the badge update ran.
+  }
+}
+
+async function setTitle(tabId, title) {
+  const target = tabId != null ? { tabId } : {};
+  try {
+    await chrome.action.setTitle({ title, ...target });
+  } catch {
+    // Tab may have been closed before the title update ran.
+  }
+}
+
+function scheduleBadgeReset(tabId) {
+  clearBadgeTimer(tabId);
+  const key = getTabKey(tabId);
+  const timerId = setTimeout(() => {
+    badgeTimers.delete(key);
+    setBadge(tabId, '');
+    setTitle(tabId, DEFAULT_TITLE);
+  }, BADGE_CLEAR_DELAY_MS);
+  badgeTimers.set(key, timerId);
+}
+
+function isShortenableUrl(url) {
+  if (typeof url !== 'string') return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+async function hasOffscreenDocument() {
+  const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH);
+  if (chrome.runtime.getContexts) {
+    const contexts = await chrome.runtime.getContexts({
+      contextTypes: ['OFFSCREEN_DOCUMENT'],
+      documentUrls: [offscreenUrl]
+    });
+    return contexts.length > 0;
+  }
+  return false;
+}
+
+function copyToClipboard(text) {
+  const task = clipboardQueue.then(async () => {
+    if (!(await hasOffscreenDocument())) {
+      await chrome.offscreen.createDocument({
+        url: OFFSCREEN_DOCUMENT_PATH,
+        reasons: [chrome.offscreen.Reason.CLIPBOARD],
+        justification: 'Copy the shortened TinyURL to the system clipboard.'
+      });
+    }
+
+    try {
+      const response = await chrome.runtime.sendMessage({
+        target: 'offscreen',
+        type: 'copy-to-clipboard',
+        text
+      });
+      if (!response?.ok) {
+        throw new Error(response?.error || 'Could not copy to the clipboard.');
+      }
+    } finally {
+      await chrome.offscreen.closeDocument().catch(() => {});
+    }
+  });
+
+  clipboardQueue = task.catch(() => {});
+  return task;
+}
+
+async function saveToHistory(originalUrl, tinyUrl) {
+  try {
+    const { history = [] } = await chrome.storage.local.get(['history']);
+    const updated = [
+      { originalUrl, tinyUrl, createdAt: Date.now() },
+      ...history.filter((entry) => entry.tinyUrl !== tinyUrl)
+    ].slice(0, MAX_HISTORY_ITEMS);
+    await chrome.storage.local.set({ history: updated });
+  } catch (error) {
+    console.warn('TinyURL Shortener: could not save history:', error);
+  }
+}
+
+function formatErrorMessage(error) {
+  if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+    return 'Request timed out. Please try again.';
+  }
+  return error?.message || 'Unexpected error shortening URL.';
+}
+
+async function shortenUrl(tabId, url, apiKey) {
+  const key = getTabKey(tabId);
+  if (inFlightTabs.has(key)) {
+    return;
+  }
+
+  clearBadgeTimer(tabId);
+
+  if (!isShortenableUrl(url)) {
+    await setBadge(tabId, 'ERR', '#F44336');
+    await setTitle(tabId, 'Only http:// and https:// URLs can be shortened.');
+    scheduleBadgeReset(tabId);
+    return;
+  }
+
+  inFlightTabs.add(key);
+  await setBadge(tabId, '...', '#FFA500');
+  await setTitle(tabId, 'Shortening URL...');
+
+  try {
+    const response = await fetch(API_URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${apiKey}`
       },
-      body: JSON.stringify({ url: tab.url })
+      body: JSON.stringify({ url }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
     });
+
     const data = await response.json().catch(() => ({}));
     const shortenedUrl = data.data && data.data.tiny_url;
+
     if (!response.ok || !shortenedUrl) {
-      throw new Error('TinyURL API error: ' + JSON.stringify(data.errors || response.status));
+      if (response.status === 401 || response.status === 403) {
+        throw new Error('Invalid or unauthorized API key. Check extension Options.');
+      }
+      if (response.status === 429) {
+        throw new Error('TinyURL rate limit exceeded. Try again later.');
+      }
+      const apiErrors = Array.isArray(data.errors) && data.errors.length
+        ? data.errors.join(', ')
+        : `HTTP ${response.status}`;
+      throw new Error(`TinyURL API error: ${apiErrors}`);
     }
 
-    // Copy inside the page. This throws on pages extensions can't touch (chrome://,
-    // the Web Store), and writeText can be refused; either way we report ERR, not OK.
-    const [injection] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: async (textToCopy) => {
-        try {
-          await navigator.clipboard.writeText(textToCopy);
-          return true;
-        } catch (e) {
-          return false;
-        }
-      },
-      args: [shortenedUrl]
-    });
-    if (!injection || injection.result !== true) throw new Error('Could not copy to the clipboard');
+    await copyToClipboard(shortenedUrl);
+    await saveToHistory(url, shortenedUrl);
 
-    setBadge(tab.id, 'OK', '#4CAF50');
+    await setBadge(tabId, 'OK', '#4CAF50');
+    await setTitle(tabId, `Copied: ${shortenedUrl}`);
   } catch (error) {
-    setBadge(tab.id, 'ERR', '#F44336');
+    const message = formatErrorMessage(error);
+    await setBadge(tabId, 'ERR', '#F44336');
+    await setTitle(tabId, `Error: ${message}`);
     console.error('TinyURL Shortener:', error);
   } finally {
-    // Clear the badge after a few seconds
-    setTimeout(() => setBadge(tab.id, ''), 3000);
+    inFlightTabs.delete(key);
+    scheduleBadgeReset(tabId);
   }
 }
 
-// Listen for a click on the extension's action icon
-chrome.action.onClicked.addListener((tab) => {
-  chrome.storage.local.get(['apiKey'], (result) => {
-    const apiKey = result.apiKey;
+async function handleShortenRequest(tabId, url) {
+  const result = await chrome.storage.local.get(['apiKey']);
+  const apiKey = (result.apiKey || '').trim();
 
-    if (!apiKey) {
-      // If no API key is found, open the options page
-      chrome.runtime.openOptionsPage();
-    } else {
-      // If an API key exists, proceed to shorten the URL
-      shortenUrl(tab, apiKey);
-    }
+  if (!apiKey) {
+    await chrome.runtime.openOptionsPage();
+    return;
+  }
+
+  await shortenUrl(tabId, url, apiKey);
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: CONTEXT_MENU_ID,
+      title: 'Shorten link with TinyURL',
+      contexts: ['link']
+    });
   });
+});
+
+chrome.action.onClicked.addListener((tab) => {
+  handleShortenRequest(tab.id, tab.url);
+});
+
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId === CONTEXT_MENU_ID && info.linkUrl) {
+    handleShortenRequest(tab?.id, info.linkUrl);
+  }
 });

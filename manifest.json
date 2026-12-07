@@ -1,12 +1,17 @@
 {
   "manifest_version": 3,
   "name": "TinyURL Shortener",
-  "version": "1.1",
-  "description": "Shortens the current tab's URL using the TinyURL API.",
+  "version": "1.2",
+  "description": "Shortens the current tab's URL or any link using the TinyURL API.",
   "permissions": [
     "activeTab",
     "storage",
-    "scripting"
+    "offscreen",
+    "clipboardWrite",
+    "contextMenus"
+  ],
+  "host_permissions": [
+    "https://api.tinyurl.com/*"
   ],
   "action": {
     "default_icon": {
@@ -17,10 +22,22 @@
     },
     "default_title": "Shorten this page's URL with TinyURL"
   },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+S",
+        "mac": "Alt+Shift+S"
+      },
+      "description": "Shorten the current tab's URL"
+    }
+  },
   "background": {
     "service_worker": "background.js"
   },
-  "options_page": "options.html",
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": false
+  },
   "icons": {
     "16": "icons/icon-16.png",
     "32": "icons/icon-32.png",
